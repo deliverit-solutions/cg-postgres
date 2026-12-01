@@ -1,0 +1,30 @@
+cg-postgres
+===============
+
+To repozytorium zawiera wyłącznie Dockerfile, skrypt testowy i konfigurację CI. Opublikowany obraz
+(ghcr.io/deliverit-solutions/cg-postgres) redystrybuuje BEZ MODYFIKACJI binaria zainstalowane
+z gotowych pakietów — nie kompilujemy ani nie łatamy żadnego z nich:
+
+- PostgreSQL — z oficjalnego obrazu bazowego `postgres:18-trixie` oraz repozytorium PGDG.
+  Licencja: PostgreSQL License.
+  https://www.postgresql.org/about/licence/
+  https://hub.docker.com/_/postgres
+  https://www.postgresql.org/download/linux/debian/
+
+- PostGIS — pakiety `postgresql-18-postgis-3` i `postgresql-18-postgis-3-scripts` z repozytorium
+  PGDG (apt.postgresql.org) wraz z zależnościami z Debiana (m.in. GEOS, PROJ, GDAL).
+  Licencja PostGIS: GNU GPL, wersja 2 lub nowsza (GPL-2.0-or-later).
+  https://postgis.net/
+  https://postgis.net/source/
+  https://wiki.postgresql.org/wiki/Apt
+
+  Kod źródłowy dokładnie tej wersji PostGIS, która jest w obrazie, jest dostępny jako pakiet źródłowy PGDG
+  w repozytorium apt.postgresql.org (wpis `deb-src` dla `trixie-pgdg`, polecenie `apt-get source postgis`;
+  wersję pakietu pokazuje `dpkg -s postgresql-18-postgis-3` w uruchomionym obrazie).
+
+- Pozostałe składniki obrazu (Debian GNU/Linux trixie i jego pakiety) podlegają własnym licencjom,
+  opisanym w /usr/share/doc/<pakiet>/copyright wewnątrz obrazu. Kod źródłowy pakietów Debiana jest
+  dostępny na https://sources.debian.org/ oraz przez `apt-get source`.
+
+Kod własny tego repozytorium (Dockerfile, test/smoke.sh, workflow) nie zmienia licencji powyższych
+składników.

@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    ignore:
+      # Zmiana majora bazy (postgres:19-…) to świadoma zmiana prefiksu tagu `18-` — nie robi jej Dependabot.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

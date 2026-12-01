@@ -1,0 +1,195 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Co poniedziałek 04:17 UTC — przebudowa łapie poprawki Debiana/PGDG.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+# Minor PostGIS w JEDNYM miejscu: tag obrazu (18-<minor>, 18-<minor>-RRRRMMDD) i asercja w smoke.
+# Gdy PGDG przejdzie na inny minor, smoke zawiedzie i nic się nie opublikuje — wtedy podbij tę
+# zmienną (patrz README, sekcja „Zmiana minora PostGIS”).
+env:
+  POSTGIS_MINOR: "3.7"
+  IMAGE: ghcr.io/deliverit-solutions/cg-postgres
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Budowa jest natywna (bez QEMU): amd64 i arm64 na własnych runnerach. Obraz budujemy zawsze od zera
+# (no-cache + pull) — bez tego cotygodniowa przebudowa użyłaby starej warstwy apt i nie złapałaby
+# nowych pakietów ani zmiany minora PostGIS.
+jobs:
+  # Ścieżka bez publikacji: pull request albo uruchomienie spoza main. Brak zapisu do pakietów.
+  verify:
+    name: verify (${{ matrix.slug }})
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { slug: amd64, platform: linux/amd64, runner: ubuntu-24.04 }
+          - { slug: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (bez publikacji, tylko do testu dymnego)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          no-cache: true
+          pull: true
+          tags: cg-postgres:smoke
+      - name: Test dymny
+        run: test/smoke.sh cg-postgres:smoke "$POSTGIS_MINOR"
+
+  # Push z main (push, cron, ręczne): każda platforma jest budowana natywnie, wypychana TYLKO po digeście
+  # (bez tagu), pobierana z powrotem po digeście i testowana. Tagi dostaje dopiero job publish —
+  # te same bajty, które przeszły smoke.
+  build:
+    name: build (${{ matrix.slug }})
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { slug: amd64, platform: linux/amd64, runner: ubuntu-24.04 }
+          - { slug: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # provenance: false — digest ma wskazywać na pojedynczy manifest platformy, a nie na indeks
+      # z atestacjami; inaczej indeks końcowy zawierałby zagnieżdżone indeksy zamiast manifestów platform.
+      - name: Build i push po digeście (bez tagu)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          no-cache: true
+          pull: true
+          provenance: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Pobranie obrazu po digeście
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker pull "$IMAGE@$DIGEST"
+      - name: Test dymny na wypchniętym digeście
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: test/smoke.sh "$IMAGE@$DIGEST" "$POSTGIS_MINOR"
+      - name: Zapis digestu
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.slug }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+          # Ponowne uruchomienie całego przebiegu ma nadpisać artefakt, a nie paść na konflikcie nazwy.
+          overwrite: true
+
+  # Tagi nadaje dopiero po zielonym build (smoke obu platform): ruchomy 18-<minor> zawsze,
+  # datowany 18-<minor>-RRRRMMDD tylko raz — pierwsza publikacja danego dnia UTC wygrywa.
+  publish:
+    name: publish (tagi)
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tagi i weryfikacja indeksu
+        run: |
+          set -euo pipefail
+
+          moving="$IMAGE:18-$POSTGIS_MINOR"
+          dated="$moving-$(date -u +%Y%m%d)"
+
+          sources=()
+          for f in /tmp/digests/*; do
+            sources+=("$IMAGE@sha256:$(basename "$f")")
+          done
+          if [[ "${#sources[@]}" -ne 2 ]]; then
+            echo "BŁĄD: oczekiwano 2 digestów (amd64 + arm64), jest ${#sources[@]}" >&2
+            exit 1
+          fi
+
+          # Czy tag datowany już istnieje? Tylko „nie znaleziono” oznacza brak; każdy inny błąd przerywa.
+          if out="$(docker buildx imagetools inspect "$dated" 2>&1)"; then
+            dated_exists=1
+          elif grep -qiE 'not found|manifest unknown|name unknown|404' <<<"$out"; then
+            dated_exists=0
+          else
+            echo "BŁĄD: nie udało się sprawdzić tagu $dated:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
+
+          tags=(--tag "$moving")
+          if [[ "$dated_exists" == 1 ]]; then
+            echo "::notice::Tag datowany $dated już istnieje — zostawiony bez zmian; zaktualizowano tylko tag ruchomy $moving."
+          else
+            tags+=(--tag "$dated")
+          fi
+
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+          # Asercja (nie tylko podgląd): indeks musi zawierać obie platformy.
+          assert_platforms() {
+            local ref="$1"
+            docker buildx imagetools inspect "$ref" --raw | jq -e '
+              [.manifests[].platform | select(. != null) | "\(.os)/\(.architecture)"] as $p
+              | ($p | index("linux/amd64")) != null and ($p | index("linux/arm64")) != null
+            ' >/dev/null || { echo "BŁĄD: $ref nie zawiera obu platform (linux/amd64 i linux/arm64)" >&2; exit 1; }
+            echo "OK  $ref zawiera linux/amd64 i linux/arm64"
+          }
+          assert_platforms "$moving"
+          if [[ "$dated_exists" == 0 ]]; then
+            assert_platforms "$dated"
+          fi
